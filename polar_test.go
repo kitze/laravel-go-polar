@@ -1,0 +1,249 @@
+package polar_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+
+	"github.com/kitze/laravel-go-polar"
+)
+
+func TestStandardWebhooksSignAndVerify(t *testing.T) {
+	t.Parallel()
+
+	whsecSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	rawSecret := "polar_whs_super_secret_token"
+	body := []byte(`{"type":"order.paid","data":{"id":"ord_1","total_amount":2900,"currency":"usd"}}`)
+	now := int64(1730000000)
+
+	for _, secret := range []string{whsecSecret, rawSecret} {
+		sig, err := polar.SignStandardWebhook(secret, "msg_123", now, body)
+		if err != nil {
+			t.Fatalf("SignStandardWebhook: %v", err)
+		}
+
+		// Valid single signature.
+		ts, err := polar.VerifyStandardWebhook(secret, "msg_123", strconv.FormatInt(now, 10), sig, body, now+10, 300)
+		if err != nil || ts != now {
+			t.Fatalf("VerifyStandardWebhook valid = (%d, %v)", ts, err)
+		}
+
+		// Valid multi-signature header (key rotation).
+		ts, err = polar.VerifyStandardWebhook(secret, "msg_123", strconv.FormatInt(now, 10), "v1,invalid== "+sig, body, now+10, 300)
+		if err != nil || ts != now {
+			t.Fatalf("VerifyStandardWebhook multi = (%d, %v)", ts, err)
+		}
+
+		// Tampered body must fail.
+		if _, err := polar.VerifyStandardWebhook(secret, "msg_123", strconv.FormatInt(now, 10), sig, []byte(`{}`), now+10, 300); !errors.Is(err, polar.ErrWebhookInvalidSignature) {
+			t.Fatalf("expected ErrWebhookInvalidSignature, got %v", err)
+		}
+
+		// Expired replay timestamp must fail.
+		if _, err := polar.VerifyStandardWebhook(secret, "msg_123", strconv.FormatInt(now-301, 10), sig, body, now, 300); !errors.Is(err, polar.ErrWebhookInvalidTimestamp) {
+			t.Fatalf("expected ErrWebhookInvalidTimestamp, got %v", err)
+		}
+	}
+}
+
+func TestPolarClientEndpoints(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/checkouts/":
+			if r.Header.Get("Authorization") != "Bearer polar_oat_test" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "chk_1",
+				"url":    "https://buy.polar.sh/chk_1",
+				"status": "open",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/customer-sessions/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  "cps_1",
+				"customer_portal_url": "https://polar.sh/portal/secret",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/customers/external/usr_42/state":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "cust_42",
+				"external_id": "usr_42",
+				"granted_benefits": []map[string]any{
+					{"id": "bg_1", "benefit_id": "ben_pro", "benefit_type": "custom"},
+				},
+				"active_subscriptions": []map[string]any{
+					{"id": "sub_1", "status": "active", "amount": 1900, "currency": "usd"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/orders/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items":      []map[string]any{{"id": "ord_9", "paid": true, "total_amount": 4900, "currency": "usd"}},
+				"pagination": map[string]any{"total_count": 1, "max_page": 1},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/customer-portal/license-keys/validate":
+			// Public endpoint must not require Authorization header.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "lk_1",
+				"organization_id": "org_1",
+				"customer_id":     "cust_1",
+				"benefit_id":      "ben_tinkerer",
+				"status":          "granted",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/customer-portal/license-keys/activate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "act_1",
+				"license_key_id": "lk_1",
+				"label":          "Tinkerer Club account",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/customer-portal/license-keys/deactivate":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := polar.NewClient(polar.Config{
+		Enabled:             true,
+		Env:                 "sandbox",
+		AccessTokenSandbox:  "polar_oat_test",
+		BenefitProIDSandbox: "ben_pro",
+		APIBaseURLOverride:  srv.URL,
+	})
+
+	ctx := context.Background()
+	chk, err := client.CreateCheckout(ctx, polar.CreateCheckoutRequest{Products: []string{"prod_1"}})
+	if err != nil || chk.ID != "chk_1" {
+		t.Fatalf("CreateCheckout = (%+v, %v)", chk, err)
+	}
+
+	portal, err := client.CreateCustomerPortalSession(ctx, "usr_42")
+	if err != nil || portal.ID != "cps_1" {
+		t.Fatalf("CreateCustomerPortalSession = (%+v, %v)", portal, err)
+	}
+
+	state, err := client.GetCustomerStateByExternalID(ctx, "usr_42")
+	if err != nil || state == nil || !client.IsProState(state) || !state.HasActiveSubscription() {
+		t.Fatalf("GetCustomerStateByExternalID = (%+v, %v)", state, err)
+	}
+
+	orders, err := client.ListOrders(ctx, polar.ListOrdersOptions{CustomerID: "cust_42"})
+	if err != nil || len(orders.Items) != 1 || orders.Items[0].ID != "ord_9" {
+		t.Fatalf("ListOrders = (%+v, %v)", orders, err)
+	}
+
+	lk, err := client.ValidateLicenseKey(ctx, polar.ValidateLicenseKeyRequest{
+		Key:            "TINK-1234",
+		OrganizationID: "org_1",
+	})
+	if err != nil || lk.ID != "lk_1" || lk.Status != "granted" {
+		t.Fatalf("ValidateLicenseKey = (%+v, %v)", lk, err)
+	}
+
+	act, err := client.ActivateLicenseKey(ctx, polar.ActivateLicenseKeyRequest{
+		Key:            "TINK-1234",
+		OrganizationID: "org_1",
+		Label:          "Tinkerer Club account",
+	})
+	if err != nil || act.ID != "act_1" {
+		t.Fatalf("ActivateLicenseKey = (%+v, %v)", act, err)
+	}
+
+	if err := client.DeactivateLicenseKey(ctx, polar.DeactivateLicenseKeyRequest{
+		Key:            "TINK-1234",
+		OrganizationID: "org_1",
+		ActivationID:   "act_1",
+	}); err != nil {
+		t.Fatalf("DeactivateLicenseKey: %v", err)
+	}
+}
+
+func TestLaravelWebhookRouteDedupAndRetry(t *testing.T) {
+	t.Parallel()
+
+	secret := "polar_whs_test_secret_12345"
+	calls := 0
+	failFirst := true
+
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":                     "testing",
+		"APP_KEY":                     "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER":              "memory",
+		"CACHE_STORE":                 "memory",
+		"POLAR_ENABLED":               "true",
+		"POLAR_ENV":                   "sandbox",
+		"POLAR_WEBHOOK_SECRET_SANDBOX": secret,
+	})
+	app, err := laravel.New(laravel.Options{
+		Env:    env,
+		Config: config.FromEnv(env),
+		Packages: []laravel.Package{
+			polar.New(func(cfg *polar.Config) {
+				cfg.OnWebhook = func(_ context.Context, ev *polar.WebhookEvent) error {
+					calls++
+					if failFirst {
+						failFirst = false
+						return errors.New("transient db error")
+					}
+					if ev.OrderPaid == nil || ev.OrderPaid.OrderID != "ord_77" {
+						return errors.New("unexpected event payload")
+					}
+					return nil
+				}
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	body := []byte(`{"type":"order.paid","data":{"id":"ord_77","total_amount":9900,"currency":"usd","customer":{"external_id":"u_1"}}}`)
+	now := time.Now().UTC().Unix()
+	sig, err := polar.SignStandardWebhook(secret, "wh_001", now, body)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/webhooks/polar", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("webhook-id", "wh_001")
+		req.Header.Set("webhook-timestamp", strconv.FormatInt(now, 10))
+		req.Header.Set("webhook-signature", sig)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1st attempt fails transiently -> 500 and releases dedup claim!
+	rec1 := send()
+	if rec1.Code != http.StatusInternalServerError {
+		t.Fatalf("1st status = %d, want 500", rec1.Code)
+	}
+
+	// 2nd attempt retries cleanly -> 200 {"received":true}!
+	rec2 := send()
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("2nd status = %d, body = %s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3rd attempt is deduplicated -> 200 {"duplicate":true,"received":true} without re-invoking callback!
+	rec3 := send()
+	if rec3.Code != http.StatusOK || calls != 2 {
+		t.Fatalf("3rd status = %d, calls = %d, body = %s", rec3.Code, calls, rec3.Body.String())
+	}
+}
