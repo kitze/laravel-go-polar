@@ -20,6 +20,7 @@ type APIError struct {
 	Status     int
 	Message    string
 	RetryAfter time.Duration
+	Err        error
 }
 
 func (e *APIError) Error() string {
@@ -29,9 +30,20 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("polar: %s failed with status %d", e.Operation, e.Status)
 }
 
+// Unwrap returns the underlying transport or I/O error, if any.
+func (e *APIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // StatusCode maps Polar errors to appropriate HTTP status codes for Laravel.
 func (e *APIError) StatusCode() int {
 	switch e.Status {
+	case http.StatusUnauthorized:
+		// Upstream Polar API token failure must not surface as 401 to end users.
+		return http.StatusBadGateway
 	case http.StatusTooManyRequests:
 		return http.StatusTooManyRequests
 	case http.StatusUnprocessableEntity:
@@ -236,7 +248,7 @@ func (c *Client) ListSubscriptions(ctx context.Context, opts ListSubscriptionsOp
 // GetProduct retrieves a Polar product by ID.
 func (c *Client) GetProduct(ctx context.Context, productID string) (*Product, error) {
 	trimmed := strings.TrimSpace(productID)
-	if trimmed == "" || strings.ContainsAny(trimmed, "/\\") {
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, "/\\") {
 		return nil, &APIError{Operation: "get_product", Status: http.StatusUnprocessableEntity, Message: "polar: product_id must not be empty"}
 	}
 	var out Product
@@ -334,13 +346,13 @@ func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody, o
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return &APIError{Operation: op, Status: http.StatusBadGateway, Message: fmt.Sprintf("polar: %s transport error", op)}
+		return &APIError{Operation: op, Status: http.StatusBadGateway, Message: fmt.Sprintf("polar: %s transport error", op), Err: err}
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return &APIError{Operation: op, Status: http.StatusBadGateway, Message: fmt.Sprintf("polar: %s read body error", op)}
+		return &APIError{Operation: op, Status: http.StatusBadGateway, Message: fmt.Sprintf("polar: %s read body error", op), Err: err}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

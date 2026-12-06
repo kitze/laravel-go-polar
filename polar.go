@@ -6,6 +6,7 @@ package polar
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -144,11 +145,22 @@ func (c Config) ToleranceSeconds() (int64, error) {
 	return int64(secs), nil
 }
 
-// DedupTTL returns the webhook deduplication TTL.
+// DedupTTL returns the webhook deduplication TTL, clamped to at least the full
+// replay tolerance window (2*tolerance + 1s) and guarded against duration overflow.
 func (c Config) DedupTTL() time.Duration {
-	secs := c.WebhookDedupTTLSeconds
+	secs := int64(c.WebhookDedupTTLSeconds)
 	if secs <= 0 {
 		secs = DefaultWebhookDedupTTLSeconds
+	}
+	if tol, err := c.ToleranceSeconds(); err == nil {
+		minSecs := 2*tol + 1
+		if secs < minSecs {
+			secs = minSecs
+		}
+	}
+	const maxSecs = int64(math.MaxInt64 / time.Second)
+	if secs > maxSecs {
+		secs = maxSecs
 	}
 	return time.Duration(secs) * time.Second
 }

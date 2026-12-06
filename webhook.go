@@ -34,6 +34,7 @@ var (
 	ErrWebhookInvalidSignature = WebhookError{Code: http.StatusUnauthorized, Message: "Webhook signature verification failed."}
 	ErrWebhookInvalidPayload   = WebhookError{Code: http.StatusBadRequest, Message: "Webhook body is not valid JSON."}
 	ErrWebhookInvalidEventData = WebhookError{Code: http.StatusUnprocessableEntity, Message: "Webhook payload is missing required fields for this event type."}
+	ErrWebhookInProgress       = WebhookError{Code: http.StatusServiceUnavailable, Message: "Webhook delivery is currently in progress."}
 )
 
 // WebhookEvent is a verified, parsed Polar webhook delivery.
@@ -99,8 +100,9 @@ type DedupStore interface {
 
 // MemoryDedupStore is a thread-safe in-memory DedupStore with TTL eviction.
 type MemoryDedupStore struct {
-	mu      sync.Mutex
-	entries map[string]time.Time
+	mu        sync.Mutex
+	entries   map[string]time.Time
+	lastSweep time.Time
 }
 
 // NewMemoryDedupStore creates an in-memory webhook deduplication store.
@@ -112,10 +114,16 @@ func (s *MemoryDedupStore) Claim(_ context.Context, key string, ttl time.Duratio
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for k, exp := range s.entries {
-		if !now.Before(exp) {
-			delete(s.entries, k)
+	if s.entries == nil {
+		s.entries = make(map[string]time.Time)
+	}
+	if len(s.entries) > 0 && (s.lastSweep.IsZero() || now.Sub(s.lastSweep) >= time.Minute) {
+		for k, exp := range s.entries {
+			if !now.Before(exp) {
+				delete(s.entries, k)
+			}
 		}
+		s.lastSweep = now
 	}
 	if exp, exists := s.entries[key]; exists && now.Before(exp) {
 		return false, nil
@@ -280,7 +288,6 @@ func ParseWebhookEvent(webhookID string, webhookTimestamp int64, body []byte) (*
 		var raw struct {
 			ID             string         `json:"id"`
 			RefundedAmount *int64         `json:"refunded_amount"`
-			Amount         *int64         `json:"amount"`
 			Currency       string         `json:"currency"`
 			CustomerID     string         `json:"customer_id"`
 			ProductID      string         `json:"product_id"`
@@ -289,15 +296,14 @@ func ParseWebhookEvent(webhookID string, webhookTimestamp int64, body []byte) (*
 		if err := json.Unmarshal(envelope.Data, &raw); err != nil || strings.TrimSpace(raw.ID) == "" || strings.TrimSpace(raw.Currency) == "" {
 			return nil, ErrWebhookInvalidEventData
 		}
-		refunded, ok := firstInt64(raw.RefundedAmount, raw.Amount)
-		if !ok {
+		if raw.RefundedAmount == nil {
 			return nil, ErrWebhookInvalidEventData
 		}
 		ev.OrderRefunded = &OrderRefundedEvent{
 			OrderID:             strings.TrimSpace(raw.ID),
 			CustomerID:          strings.TrimSpace(raw.CustomerID),
 			ProductID:           strings.TrimSpace(raw.ProductID),
-			TotalRefundedAmount: refunded,
+			TotalRefundedAmount: *raw.RefundedAmount,
 			Currency:            strings.TrimSpace(raw.Currency),
 			Metadata:            raw.Metadata,
 		}
@@ -402,24 +408,57 @@ func ProcessWebhookRequest(
 	}
 
 	dedupKey := fmt.Sprintf("polar:webhook:%s:%s", env, webhookID)
+	inflightKey := dedupKey + ":inflight"
+	dedupTTL := cfg.DedupTTL()
+	minTTL := time.Duration(2*tolerance+1) * time.Second
+	if dedupTTL < minTTL {
+		dedupTTL = minTTL
+	}
+	releaseKey := func(key string) {
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+		defer cancel()
+		_ = dedup.Release(relCtx, key)
+	}
+
+	completed := false
 	if dedup != nil {
-		claimed, err := dedup.Claim(ctx, dedupKey, cfg.DedupTTL())
+		inflightTTL := min(dedupTTL, 5*time.Minute)
+		if inflightTTL < time.Second {
+			inflightTTL = time.Second
+		}
+		inflightClaimed, err := dedup.Claim(ctx, inflightKey, inflightTTL)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !inflightClaimed {
+			return 0, nil, ErrWebhookInProgress
+		}
+		defer releaseKey(inflightKey)
+
+		claimed, err := dedup.Claim(ctx, dedupKey, dedupTTL)
 		if err != nil {
 			return 0, nil, err
 		}
 		if !claimed {
 			return http.StatusOK, map[string]any{"received": true, "duplicate": true}, nil
 		}
+		defer func() {
+			if !completed {
+				releaseKey(dedupKey)
+			}
+		}()
 	}
 
 	if onEvent != nil {
 		if err := onEvent(ctx, event); err != nil {
-			if dedup != nil {
-				_ = dedup.Release(ctx, dedupKey)
-			}
 			return 0, nil, err
 		}
 	}
+	completed = true
 
 	return http.StatusOK, map[string]any{"received": true}, nil
 }

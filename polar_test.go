@@ -247,3 +247,140 @@ func TestLaravelWebhookRouteDedupAndRetry(t *testing.T) {
 		t.Fatalf("3rd status = %d, calls = %d, body = %s", rec3.Code, calls, rec3.Body.String())
 	}
 }
+
+func TestWebhookInFlightPanicDedupTTLAndRefundedParsing(t *testing.T) {
+	t.Parallel()
+
+	secret := "polar_whs_test_secret_12345"
+	cfg := polar.Config{
+		Enabled:                 true,
+		Env:                     "sandbox",
+		WebhookSecretSandbox:    secret,
+		WebhookToleranceSeconds: 300,
+		WebhookDedupTTLSeconds:  1, // shorter than replay window -> must clamp to >= 2*300+1
+	}
+	if got := cfg.DedupTTL(); got < 601*time.Second {
+		t.Fatalf("DedupTTL = %v, want >= 601s", got)
+	}
+
+	// 1. In-flight duplicate returns 503 ErrWebhookInProgress (not 200 duplicate); once A fails, retry succeeds.
+	dedup := polar.NewMemoryDedupStore()
+	body := []byte(`{"type":"order.paid","data":{"id":"ord_88","total_amount":4900,"currency":"usd"}}`)
+	now := time.Now().UTC()
+	sig, err := polar.SignStandardWebhook(secret, "wh_inflight", now.Unix(), body)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	makeReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/webhooks/polar", bytes.NewReader(body))
+		req.Header.Set("webhook-id", "wh_inflight")
+		req.Header.Set("webhook-timestamp", strconv.FormatInt(now.Unix(), 10))
+		req.Header.Set("webhook-signature", sig)
+		return req
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	errA := make(chan error, 1)
+	go func() {
+		_, _, err := polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makeReq(), now, func(context.Context, *polar.WebhookEvent) error {
+			close(entered)
+			<-release
+			return errors.New("db failed")
+		})
+		errA <- err
+	}()
+	<-entered
+
+	// Concurrent delivery B while A is in-flight must get ErrWebhookInProgress (503).
+	_, _, errB := polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makeReq(), now, func(context.Context, *polar.WebhookEvent) error {
+		t.Error("concurrent delivery B must not run callback while A is in-flight")
+		return nil
+	})
+	if !errors.Is(errB, polar.ErrWebhookInProgress) {
+		t.Fatalf("in-flight duplicate err = %v, want ErrWebhookInProgress", errB)
+	}
+
+	close(release)
+	if err := <-errA; err == nil {
+		t.Fatal("expected A to fail")
+	}
+
+	// After A failed and released claim, retry C must run and succeed.
+	ranC := false
+	statusC, _, errC := polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makeReq(), now, func(context.Context, *polar.WebhookEvent) error {
+		ranC = true
+		return nil
+	})
+	if errC != nil || statusC != http.StatusOK || !ranC {
+		t.Fatalf("retry C = (%d, %v, ran=%v), want 200 ran=true", statusC, errC, ranC)
+	}
+
+	// 2. Callback panic must release dedup claim so retry runs cleanly.
+	sigPanic, _ := polar.SignStandardWebhook(secret, "wh_panic", now.Unix(), body)
+	makePanicReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/webhooks/polar", bytes.NewReader(body))
+		req.Header.Set("webhook-id", "wh_panic")
+		req.Header.Set("webhook-timestamp", strconv.FormatInt(now.Unix(), 10))
+		req.Header.Set("webhook-signature", sigPanic)
+		return req
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _, _ = polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makePanicReq(), now, func(context.Context, *polar.WebhookEvent) error {
+			panic("boom")
+		})
+	}()
+	ranAfterPanic := false
+	statusP, _, errP := polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makePanicReq(), now, func(context.Context, *polar.WebhookEvent) error {
+		ranAfterPanic = true
+		return nil
+	})
+	if errP != nil || statusP != http.StatusOK || !ranAfterPanic {
+		t.Fatalf("retry after panic = (%d, %v, ran=%v), want 200 ran=true", statusP, errP, ranAfterPanic)
+	}
+
+	// 3. order.refunded without refunded_amount must fail instead of falling back to order amount.
+	if _, err := polar.ParseWebhookEvent("wh_ref_missing", now.Unix(), []byte(`{"type":"order.refunded","data":{"id":"ord_1","amount":9900,"currency":"usd"}}`)); !errors.Is(err, polar.ErrWebhookInvalidEventData) {
+		t.Fatalf("expected ErrWebhookInvalidEventData when refunded_amount absent, got %v", err)
+	}
+	evRef, err := polar.ParseWebhookEvent("wh_ref_ok", now.Unix(), []byte(`{"type":"order.refunded","data":{"id":"ord_1","amount":9900,"refunded_amount":1500,"currency":"usd"}}`))
+	if err != nil || evRef.OrderRefunded == nil || evRef.OrderRefunded.TotalRefundedAmount != 1500 {
+		t.Fatalf("valid order.refunded = (%+v, %v)", evRef, err)
+	}
+}
+
+func TestAPIErrorStatusMappingUnwrapAndProductPathValidation(t *testing.T) {
+	t.Parallel()
+
+	// Upstream 401 must map to 502 Bad Gateway, not 401 to end user.
+	unauthErr := &polar.APIError{Operation: "create_checkout", Status: http.StatusUnauthorized}
+	if got := unauthErr.StatusCode(); got != http.StatusBadGateway {
+		t.Fatalf("401 StatusCode() = %d, want 502", got)
+	}
+
+	// Canceled context must be unwrappable via errors.Is.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	client := polar.NewClient(polar.Config{
+		Enabled:            true,
+		Env:                "sandbox",
+		AccessTokenSandbox: "polar_oat_test",
+		APIBaseURLOverride: srv.URL,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.ListOrders(ctx, polar.ListOrdersOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected errors.Is(err, context.Canceled), got %v", err)
+	}
+
+	// GetProduct must reject "." and ".." traversal segments.
+	for _, bad := range []string{".", "..", "a/b"} {
+		if _, err := client.GetProduct(context.Background(), bad); err == nil {
+			t.Fatalf("GetProduct(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
