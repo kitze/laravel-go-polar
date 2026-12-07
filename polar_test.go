@@ -179,12 +179,12 @@ func TestLaravelWebhookRouteDedupAndRetry(t *testing.T) {
 	failFirst := true
 
 	env := config.NewEnv(map[string]string{
-		"APP_ENV":                     "testing",
-		"APP_KEY":                     "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		"SESSION_DRIVER":              "memory",
-		"CACHE_STORE":                 "memory",
-		"POLAR_ENABLED":               "true",
-		"POLAR_ENV":                   "sandbox",
+		"APP_ENV":                      "testing",
+		"APP_KEY":                      "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER":               "memory",
+		"CACHE_STORE":                  "memory",
+		"POLAR_ENABLED":                "true",
+		"POLAR_ENV":                    "sandbox",
 		"POLAR_WEBHOOK_SECRET_SANDBOX": secret,
 	})
 	app, err := laravel.New(laravel.Options{

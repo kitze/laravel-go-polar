@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -35,7 +36,31 @@ var (
 	ErrWebhookInvalidPayload   = WebhookError{Code: http.StatusBadRequest, Message: "Webhook body is not valid JSON."}
 	ErrWebhookInvalidEventData = WebhookError{Code: http.StatusUnprocessableEntity, Message: "Webhook payload is missing required fields for this event type."}
 	ErrWebhookInProgress       = WebhookError{Code: http.StatusServiceUnavailable, Message: "Webhook delivery is currently in progress."}
+	// ErrWebhookIgnored can be returned (directly or via IgnoreWebhookEvent) by a
+	// WebhookCallback to acknowledge a verified event with HTTP 202 Accepted without
+	// triggering provider retries (e.g. unmapped products in a shared Polar org).
+	ErrWebhookIgnored = errors.New("polar: webhook event ignored")
 )
+
+// IgnoredWebhookError wraps ErrWebhookIgnored with an optional machine-readable reason.
+type IgnoredWebhookError struct {
+	Reason string
+}
+
+func (e IgnoredWebhookError) Error() string {
+	if e.Reason != "" {
+		return "polar: webhook event ignored: " + e.Reason
+	}
+	return ErrWebhookIgnored.Error()
+}
+
+func (e IgnoredWebhookError) Unwrap() error { return ErrWebhookIgnored }
+
+// IgnoreWebhookEvent returns an error signaling ProcessWebhookRequest to reply
+// HTTP 202 Accepted (`{"received":true,"ignored":true,"reason":...}`).
+func IgnoreWebhookEvent(reason string) error {
+	return IgnoredWebhookError{Reason: strings.TrimSpace(reason)}
+}
 
 // WebhookEvent is a verified, parsed Polar webhook delivery.
 type WebhookEvent struct {
@@ -58,8 +83,12 @@ type OrderPaidEvent struct {
 	CustomerEmail      string         `json:"customer_email,omitempty"`
 	ProductID          string         `json:"product_id,omitempty"`
 	CheckoutID         string         `json:"checkout_id,omitempty"`
+	SubscriptionID     string         `json:"subscription_id,omitempty"`
+	BillingReason      string         `json:"billing_reason,omitempty"`
 	Amount             int64          `json:"amount"`
+	NetAmount          int64          `json:"net_amount,omitempty"`
 	Currency           string         `json:"currency"`
+	Seats              *int           `json:"seats,omitempty"`
 	Metadata           map[string]any `json:"metadata,omitempty"`
 }
 
@@ -78,13 +107,23 @@ type CustomerStateChangedEvent struct {
 	State CustomerState `json:"state"`
 }
 
-// SubscriptionEvent holds typed fields for `subscription.*` webhooks.
+// SubscriptionEvent holds typed fields for `subscription.*` webhooks
+// (including subscription.created, updated, active, past_due, uncanceled,
+// canceled, and revoked).
 type SubscriptionEvent struct {
-	SubscriptionID     string `json:"subscription_id"`
-	Status             string `json:"status,omitempty"`
-	CustomerID         string `json:"customer_id,omitempty"`
-	ExternalCustomerID string `json:"external_customer_id,omitempty"`
-	ProductID          string `json:"product_id,omitempty"`
+	SubscriptionID     string         `json:"subscription_id"`
+	Status             string         `json:"status,omitempty"`
+	CustomerID         string         `json:"customer_id,omitempty"`
+	ExternalCustomerID string         `json:"external_customer_id,omitempty"`
+	ProductID          string         `json:"product_id,omitempty"`
+	CheckoutID         string         `json:"checkout_id,omitempty"`
+	CancelAtPeriodEnd  bool           `json:"cancel_at_period_end,omitempty"`
+	CurrentPeriodEnd   *time.Time     `json:"current_period_end,omitempty"`
+	ModifiedAt         *time.Time     `json:"modified_at,omitempty"`
+	TrialStart         *time.Time     `json:"trial_start,omitempty"`
+	TrialEnd           *time.Time     `json:"trial_end,omitempty"`
+	Seats              *int           `json:"seats,omitempty"`
+	Metadata           map[string]any `json:"metadata,omitempty"`
 }
 
 // WebhookCallback handles a verified, deduplicated Polar webhook event.
@@ -139,6 +178,46 @@ func (s *MemoryDedupStore) Release(_ context.Context, key string) error {
 	return nil
 }
 
+// WebhookSecretState classifies a Polar webhook secret without revealing it.
+type WebhookSecretState string
+
+const (
+	WebhookSecretConfigured   WebhookSecretState = "configured"
+	WebhookSecretMalformed    WebhookSecretState = "malformed"
+	WebhookSecretUnconfigured WebhookSecretState = "unconfigured"
+)
+
+// ClassifyWebhookSecret inspects secret format without exposing secret material.
+func ClassifyWebhookSecret(secret string) WebhookSecretState {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return WebhookSecretUnconfigured
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return WebhookSecretMalformed
+	}
+	if strings.HasPrefix(trimmed, "whsec_") {
+		encoded := strings.TrimPrefix(trimmed, "whsec_")
+		if encoded == "" {
+			return WebhookSecretMalformed
+		}
+		if _, err := decodeBase64Flexible(encoded); err != nil {
+			return WebhookSecretMalformed
+		}
+	}
+	return WebhookSecretConfigured
+}
+
+func decodeBase64Flexible(encoded string) ([]byte, error) {
+	if decoded, err := base64.StdEncoding.DecodeString(encoded); err == nil && len(decoded) > 0 {
+		return decoded, nil
+	}
+	if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(encoded, "=")); err == nil && len(decoded) > 0 {
+		return decoded, nil
+	}
+	return nil, ErrWebhookUnconfigured
+}
+
 // DecodeWebhookSecret strictly decodes a Standard Webhooks (`whsec_<base64>`)
 // or Polar raw (`polar_whs_...`) secret. Rejects empty secrets and invalid base64.
 func DecodeWebhookSecret(secret string) ([]byte, error) {
@@ -152,7 +231,7 @@ func DecodeWebhookSecret(secret string) ([]byte, error) {
 		if encoded == "" {
 			return nil, ErrWebhookUnconfigured
 		}
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		decoded, err := decodeBase64Flexible(encoded)
 		if err != nil || len(decoded) == 0 {
 			return nil, ErrWebhookUnconfigured
 		}
@@ -164,6 +243,32 @@ func DecodeWebhookSecret(secret string) ([]byte, error) {
 		return nil, ErrWebhookUnconfigured
 	}
 	return key, nil
+}
+
+// CandidateWebhookKeys returns all valid HMAC key derivations for a single secret,
+// supporting both Standard Webhooks (`whsec_` base64-decoded) AND legacy Polar SDK
+// raw UTF-8 secret bytes so deliveries verify seamlessly across SDK versions.
+func CandidateWebhookKeys(secret string) ([][]byte, error) {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return nil, ErrWebhookUnconfigured
+	}
+	keys := make([][]byte, 0, 2)
+	if strings.HasPrefix(trimmed, "whsec_") {
+		encoded := strings.TrimSpace(strings.TrimPrefix(trimmed, "whsec_"))
+		if decoded, err := decodeBase64Flexible(encoded); err == nil && len(decoded) > 0 {
+			keys = append(keys, decoded)
+		}
+		// Legacy Polar SDK fallback: raw UTF-8 bytes of the full whsec_... string.
+		keys = append(keys, []byte(trimmed))
+		return keys, nil
+	}
+	// Raw UTF-8 secret (e.g. polar_whs_...) first, plus optional base64 decode fallback.
+	keys = append(keys, []byte(trimmed))
+	if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+		keys = append(keys, decoded)
+	}
+	return keys, nil
 }
 
 func signRawTimestamp(key []byte, webhookID, timestampRaw string, body []byte) string {
@@ -186,11 +291,34 @@ func SignStandardWebhook(secret, webhookID string, timestamp int64, body []byte)
 	return signRawTimestamp(key, webhookID, strconv.FormatInt(timestamp, 10), body), nil
 }
 
+// SignStandardWebhookRaw signs a webhook payload using the raw UTF-8 bytes of
+// secret (matching legacy Polar SDK signing behavior).
+func SignStandardWebhookRaw(secret, webhookID string, timestamp int64, body []byte) (string, error) {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return "", ErrWebhookUnconfigured
+	}
+	return signRawTimestamp([]byte(trimmed), webhookID, strconv.FormatInt(timestamp, 10), body), nil
+}
+
 // VerifyStandardWebhook verifies a Standard Webhooks signature header against
 // the exact raw body, checking replay tolerance and constant-time equality across
-// space-separated `v1,<sig>` entries. Returns the verified Unix timestamp.
+// space-separated `v1,<sig>` entries. Supports both `whsec_` base64-decoded keys
+// AND legacy raw UTF-8 secret fallback. Returns the verified Unix timestamp.
 func VerifyStandardWebhook(
 	secret, webhookID, timestampHeader, signatureHeader string,
+	body []byte,
+	nowUnix, toleranceSecs int64,
+) (int64, error) {
+	return VerifyStandardWebhookWithSecrets([]string{secret}, webhookID, timestampHeader, signatureHeader, body, nowUnix, toleranceSecs)
+}
+
+// VerifyStandardWebhookWithSecrets verifies a Standard Webhooks signature against
+// one or more configured secrets (e.g. primary + secondary rotation secret), trying
+// both `whsec_` base64-decoded and legacy raw UTF-8 key derivations for each secret.
+func VerifyStandardWebhookWithSecrets(
+	secrets []string,
+	webhookID, timestampHeader, signatureHeader string,
 	body []byte,
 	nowUnix, toleranceSecs int64,
 ) (int64, error) {
@@ -212,21 +340,31 @@ func VerifyStandardWebhook(
 		return 0, ErrWebhookInvalidTimestamp
 	}
 
-	key, err := DecodeWebhookSecret(secret)
-	if err != nil {
-		return 0, err
-	}
-
-	expected := signRawTimestamp(key, webhookID, tsRaw, body)
-	expectedSig := []byte(strings.TrimPrefix(expected, "v1,"))
-
-	for _, part := range strings.Fields(signatureHeader) {
-		if !strings.HasPrefix(part, "v1,") {
+	var allKeys [][]byte
+	for _, s := range secrets {
+		if strings.TrimSpace(s) == "" {
 			continue
 		}
-		candidate := []byte(strings.TrimPrefix(part, "v1,"))
-		if hmac.Equal(candidate, expectedSig) {
-			return ts, nil
+		if cand, err := CandidateWebhookKeys(s); err == nil {
+			allKeys = append(allKeys, cand...)
+		}
+	}
+	if len(allKeys) == 0 {
+		return 0, ErrWebhookUnconfigured
+	}
+
+	sigParts := strings.Fields(signatureHeader)
+	for _, key := range allKeys {
+		expected := signRawTimestamp(key, webhookID, tsRaw, body)
+		expectedSig := []byte(strings.TrimPrefix(expected, "v1,"))
+		for _, part := range sigParts {
+			if !strings.HasPrefix(part, "v1,") {
+				continue
+			}
+			candidate := []byte(strings.TrimPrefix(part, "v1,"))
+			if hmac.Equal(candidate, expectedSig) {
+				return ts, nil
+			}
 		}
 	}
 	return 0, ErrWebhookInvalidSignature
@@ -252,31 +390,43 @@ func ParseWebhookEvent(webhookID string, webhookTimestamp int64, body []byte) (*
 	switch envelope.Type {
 	case "order.paid":
 		var raw struct {
-			ID          string         `json:"id"`
-			Amount      *int64         `json:"amount"`
-			TotalAmount *int64         `json:"total_amount"`
-			Currency    string         `json:"currency"`
-			CustomerID  string         `json:"customer_id"`
-			ProductID   string         `json:"product_id"`
-			CheckoutID  string         `json:"checkout_id"`
-			Metadata    map[string]any `json:"metadata"`
-			Customer    *OrderCustomer `json:"customer"`
+			ID             string         `json:"id"`
+			Amount         *int64         `json:"amount"`
+			TotalAmount    *int64         `json:"total_amount"`
+			NetAmount      *int64         `json:"net_amount"`
+			Currency       string         `json:"currency"`
+			CustomerID     string         `json:"customer_id"`
+			ProductID      string         `json:"product_id"`
+			CheckoutID     string         `json:"checkout_id"`
+			SubscriptionID string         `json:"subscription_id"`
+			BillingReason  string         `json:"billing_reason"`
+			Seats          *int           `json:"seats"`
+			Metadata       map[string]any `json:"metadata"`
+			Customer       *OrderCustomer `json:"customer"`
 		}
 		if err := json.Unmarshal(envelope.Data, &raw); err != nil || strings.TrimSpace(raw.ID) == "" || strings.TrimSpace(raw.Currency) == "" {
 			return nil, ErrWebhookInvalidEventData
 		}
-		amount, ok := firstInt64(raw.TotalAmount, raw.Amount)
+		amount, ok := firstInt64(raw.TotalAmount, raw.Amount, raw.NetAmount)
 		if !ok {
 			return nil, ErrWebhookInvalidEventData
 		}
+		var netAmt int64
+		if raw.NetAmount != nil {
+			netAmt = *raw.NetAmount
+		}
 		paid := &OrderPaidEvent{
-			OrderID:    strings.TrimSpace(raw.ID),
-			CustomerID: strings.TrimSpace(raw.CustomerID),
-			ProductID:  strings.TrimSpace(raw.ProductID),
-			CheckoutID: strings.TrimSpace(raw.CheckoutID),
-			Amount:     amount,
-			Currency:   strings.TrimSpace(raw.Currency),
-			Metadata:   raw.Metadata,
+			OrderID:        strings.TrimSpace(raw.ID),
+			CustomerID:     strings.TrimSpace(raw.CustomerID),
+			ProductID:      strings.TrimSpace(raw.ProductID),
+			CheckoutID:     strings.TrimSpace(raw.CheckoutID),
+			SubscriptionID: strings.TrimSpace(raw.SubscriptionID),
+			BillingReason:  strings.TrimSpace(raw.BillingReason),
+			Amount:         amount,
+			NetAmount:      netAmt,
+			Currency:       strings.TrimSpace(raw.Currency),
+			Seats:          raw.Seats,
+			Metadata:       raw.Metadata,
 		}
 		if raw.Customer != nil {
 			paid.ExternalCustomerID = strings.TrimSpace(raw.Customer.ExternalID)
@@ -315,22 +465,38 @@ func ParseWebhookEvent(webhookID string, webhookTimestamp int64, body []byte) (*
 		}
 		ev.CustomerStateChanged = &CustomerStateChangedEvent{State: state}
 
-	case "subscription.created", "subscription.updated", "subscription.active", "subscription.canceled", "subscription.revoked":
+	case "subscription.created", "subscription.updated", "subscription.active", "subscription.past_due", "subscription.uncanceled", "subscription.canceled", "subscription.revoked":
 		var raw struct {
-			ID         string         `json:"id"`
-			Status     string         `json:"status"`
-			CustomerID string         `json:"customer_id"`
-			ProductID  string         `json:"product_id"`
-			Customer   *OrderCustomer `json:"customer"`
+			ID                string         `json:"id"`
+			Status            string         `json:"status"`
+			CustomerID        string         `json:"customer_id"`
+			ProductID         string         `json:"product_id"`
+			CheckoutID        string         `json:"checkout_id"`
+			CancelAtPeriodEnd bool           `json:"cancel_at_period_end"`
+			CurrentPeriodEnd  *time.Time     `json:"current_period_end"`
+			ModifiedAt        *time.Time     `json:"modified_at"`
+			TrialStart        *time.Time     `json:"trial_start"`
+			TrialEnd          *time.Time     `json:"trial_end"`
+			Seats             *int           `json:"seats"`
+			Metadata          map[string]any `json:"metadata"`
+			Customer          *OrderCustomer `json:"customer"`
 		}
 		if err := json.Unmarshal(envelope.Data, &raw); err != nil || strings.TrimSpace(raw.ID) == "" {
 			return nil, ErrWebhookInvalidEventData
 		}
 		sub := &SubscriptionEvent{
-			SubscriptionID: strings.TrimSpace(raw.ID),
-			Status:         strings.TrimSpace(raw.Status),
-			CustomerID:     strings.TrimSpace(raw.CustomerID),
-			ProductID:      strings.TrimSpace(raw.ProductID),
+			SubscriptionID:    strings.TrimSpace(raw.ID),
+			Status:            strings.TrimSpace(raw.Status),
+			CustomerID:        strings.TrimSpace(raw.CustomerID),
+			ProductID:         strings.TrimSpace(raw.ProductID),
+			CheckoutID:        strings.TrimSpace(raw.CheckoutID),
+			CancelAtPeriodEnd: raw.CancelAtPeriodEnd,
+			CurrentPeriodEnd:  raw.CurrentPeriodEnd,
+			ModifiedAt:        raw.ModifiedAt,
+			TrialStart:        raw.TrialStart,
+			TrialEnd:          raw.TrialEnd,
+			Seats:             raw.Seats,
+			Metadata:          raw.Metadata,
 		}
 		if raw.Customer != nil {
 			sub.ExternalCustomerID = strings.TrimSpace(raw.Customer.ExternalID)
@@ -380,8 +546,8 @@ func ProcessWebhookRequest(
 	if err != nil {
 		return 0, nil, ErrWebhookUnconfigured
 	}
-	secret := cfg.WebhookSecret()
-	if secret == "" {
+	secrets := cfg.WebhookSecrets()
+	if len(secrets) == 0 {
 		return 0, nil, ErrWebhookUnconfigured
 	}
 
@@ -397,7 +563,7 @@ func ProcessWebhookRequest(
 		return 0, nil, ErrWebhookInvalidPayload
 	}
 
-	verifiedTS, err := VerifyStandardWebhook(secret, webhookID, tsHeader, sigHeader, body, now.Unix(), tolerance)
+	verifiedTS, err := VerifyStandardWebhookWithSecrets(secrets, webhookID, tsHeader, sigHeader, body, now.Unix(), tolerance)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -455,6 +621,15 @@ func ProcessWebhookRequest(
 
 	if onEvent != nil {
 		if err := onEvent(ctx, event); err != nil {
+			if errors.Is(err, ErrWebhookIgnored) {
+				completed = true
+				resp := map[string]any{"received": true, "ignored": true}
+				var ignErr IgnoredWebhookError
+				if errors.As(err, &ignErr) && ignErr.Reason != "" {
+					resp["reason"] = ignErr.Reason
+				}
+				return http.StatusAccepted, resp, nil
+			}
 			return 0, nil, err
 		}
 	}

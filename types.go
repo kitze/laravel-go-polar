@@ -3,6 +3,7 @@ package polar
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // CreateCheckoutRequest creates a hosted Polar checkout session.
@@ -20,10 +21,50 @@ type CreateCheckoutRequest struct {
 
 // CheckoutSession represents a Polar checkout session response.
 type CheckoutSession struct {
-	ID        string `json:"id"`
-	URL       string `json:"url"`
-	Status    string `json:"status,omitempty"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	ID             string `json:"id"`
+	URL            string `json:"url"`
+	Status         string `json:"status,omitempty"`
+	ProductPriceID string `json:"product_price_id,omitempty"`
+	ExpiresAt      string `json:"expires_at,omitempty"`
+}
+
+// CreateCustomerRequest creates a Polar customer record via POST /v1/customers/.
+type CreateCustomerRequest struct {
+	Email      string         `json:"email"`
+	Name       string         `json:"name,omitempty"`
+	ExternalID string         `json:"external_id,omitempty"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
+}
+
+// Customer represents a Polar customer returned by /v1/customers/.
+type Customer struct {
+	ID             string         `json:"id"`
+	Email          string         `json:"email"`
+	Name           string         `json:"name,omitempty"`
+	ExternalID     string         `json:"external_id,omitempty"`
+	OrganizationID string         `json:"organization_id,omitempty"`
+	CreatedAt      string         `json:"created_at,omitempty"`
+	ModifiedAt     string         `json:"modified_at,omitempty"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+}
+
+// DiscountRef represents an active discount attached to a Polar subscription.
+type DiscountRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// UpdateSubscriptionRequest is the PATCH payload for /v1/subscriptions/{id}.
+type UpdateSubscriptionRequest struct {
+	ProductID                   *string    `json:"product_id,omitempty"`
+	ProrationBehavior           *string    `json:"proration_behavior,omitempty"`
+	DiscountID                  *string    `json:"discount_id,omitempty"`
+	Seats                       *int       `json:"seats,omitempty"`
+	CancelAtPeriodEnd           *bool      `json:"cancel_at_period_end,omitempty"`
+	CustomerCancellationReason  *string    `json:"customer_cancellation_reason,omitempty"`
+	CustomerCancellationComment *string    `json:"customer_cancellation_comment,omitempty"`
+	CurrentBillingPeriodEnd     *time.Time `json:"current_billing_period_end,omitempty"`
+	Revoke                      *bool      `json:"revoke,omitempty"`
 }
 
 // CustomerPortalSession represents a Polar customer portal session response.
@@ -39,17 +80,22 @@ func (s CustomerPortalSession) String() string {
 
 // Subscription represents a Polar recurring subscription.
 type Subscription struct {
-	ID                string `json:"id"`
-	Status            string `json:"status"`
-	Amount            int64  `json:"amount"`
-	Currency          string `json:"currency"`
-	RecurringInterval string `json:"recurring_interval"`
-	CancelAtPeriodEnd bool   `json:"cancel_at_period_end"`
-	CurrentPeriodEnd  string `json:"current_period_end,omitempty"`
-	StartedAt         string `json:"started_at,omitempty"`
-	EndsAt            string `json:"ends_at,omitempty"`
-	ProductID         string `json:"product_id,omitempty"`
-	CustomerID        string `json:"customer_id,omitempty"`
+	ID                string       `json:"id"`
+	Status            string       `json:"status"`
+	Amount            int64        `json:"amount"`
+	Currency          string       `json:"currency"`
+	RecurringInterval string       `json:"recurring_interval"`
+	CancelAtPeriodEnd bool         `json:"cancel_at_period_end"`
+	CurrentPeriodEnd  string       `json:"current_period_end,omitempty"`
+	StartedAt         string       `json:"started_at,omitempty"`
+	EndsAt            string       `json:"ends_at,omitempty"`
+	TrialEnd          string       `json:"trial_end,omitempty"`
+	ModifiedAt        string       `json:"modified_at,omitempty"`
+	ProductID         string       `json:"product_id,omitempty"`
+	CustomerID        string       `json:"customer_id,omitempty"`
+	DiscountID        *string      `json:"discount_id,omitempty"`
+	Discount          *DiscountRef `json:"discount,omitempty"`
+	Seats             *int         `json:"seats,omitempty"`
 }
 
 // GrantedBenefit represents a Polar granted benefit on a customer.

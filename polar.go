@@ -55,19 +55,21 @@ func (e Environment) APIBaseURL() string {
 
 // Config configures the polar package and API client.
 type Config struct {
-	Enabled                 bool
-	Env                     string
-	AccessTokenSandbox      string
-	AccessTokenProd         string
-	WebhookSecretSandbox    string
-	WebhookSecretProd       string
-	BenefitProIDSandbox     string
-	BenefitProIDProd        string
-	WebhookPath             string
-	WebhookToleranceSeconds int
-	WebhookDedupTTLSeconds  int
-	APIBaseURLOverride      string
-	HTTPClient              *http.Client
+	Enabled                       bool
+	Env                           string
+	AccessTokenSandbox            string
+	AccessTokenProd               string
+	WebhookSecretSandbox          string
+	WebhookSecretProd             string
+	WebhookSecretSecondarySandbox string
+	WebhookSecretSecondaryProd    string
+	BenefitProIDSandbox           string
+	BenefitProIDProd              string
+	WebhookPath                   string
+	WebhookToleranceSeconds       int
+	WebhookDedupTTLSeconds        int
+	APIBaseURLOverride            string
+	HTTPClient                    *http.Client
 
 	// OnWebhook is an optional callback invoked by the auto-mounted webhook route
 	// when Enabled is true and OnWebhook is non-nil.
@@ -119,6 +121,32 @@ func (c Config) WebhookSecret() string {
 		return strings.TrimSpace(c.WebhookSecretProd)
 	}
 	return strings.TrimSpace(c.WebhookSecretSandbox)
+}
+
+// WebhookSecrets returns all configured webhook secrets for the active
+// environment (primary plus optional secondary rotation secret).
+func (c Config) WebhookSecrets() []string {
+	env, err := c.Environment()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	if env == EnvProduction {
+		if s := strings.TrimSpace(c.WebhookSecretProd); s != "" {
+			out = append(out, s)
+		}
+		if s := strings.TrimSpace(c.WebhookSecretSecondaryProd); s != "" {
+			out = append(out, s)
+		}
+	} else {
+		if s := strings.TrimSpace(c.WebhookSecretSandbox); s != "" {
+			out = append(out, s)
+		}
+		if s := strings.TrimSpace(c.WebhookSecretSecondarySandbox); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // ProBenefitID returns the configured Pro benefit ID for the active environment.

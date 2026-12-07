@@ -132,6 +132,102 @@ func (c *Client) CreateCheckout(ctx context.Context, req CreateCheckoutRequest) 
 	return &out, nil
 }
 
+// CreateCustomer creates a customer in Polar (`POST /v1/customers/`).
+func (c *Client) CreateCustomer(ctx context.Context, req CreateCustomerRequest) (*Customer, error) {
+	req.Email = strings.TrimSpace(req.Email)
+	req.Name = strings.TrimSpace(req.Name)
+	req.ExternalID = strings.TrimSpace(req.ExternalID)
+	if req.Email == "" {
+		return nil, &APIError{Operation: "create_customer", Status: http.StatusUnprocessableEntity, Message: "polar: customer email must not be empty"}
+	}
+	var out Customer
+	if err := c.doJSON(ctx, "create_customer", http.MethodPost, "/customers/", req, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetSubscription retrieves a Polar subscription by ID (`GET /v1/subscriptions/{id}`).
+func (c *Client) GetSubscription(ctx context.Context, subscriptionID string) (*Subscription, error) {
+	trimmed := strings.TrimSpace(subscriptionID)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, "/\\") {
+		return nil, &APIError{Operation: "get_subscription", Status: http.StatusUnprocessableEntity, Message: "polar: subscription_id must not be empty"}
+	}
+	var out Subscription
+	if err := c.doJSON(ctx, "get_subscription", http.MethodGet, "/subscriptions/"+url.PathEscape(trimmed), nil, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UpdateSubscription applies a PATCH update to a Polar subscription (`PATCH /v1/subscriptions/{id}`).
+func (c *Client) UpdateSubscription(ctx context.Context, subscriptionID string, req UpdateSubscriptionRequest) (*Subscription, error) {
+	trimmed := strings.TrimSpace(subscriptionID)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, "/\\") {
+		return nil, &APIError{Operation: "update_subscription", Status: http.StatusUnprocessableEntity, Message: "polar: subscription_id must not be empty"}
+	}
+	var out Subscription
+	if err := c.doJSON(ctx, "update_subscription", http.MethodPatch, "/subscriptions/"+url.PathEscape(trimmed), req, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CancelSubscription schedules cancel_at_period_end on a Polar subscription.
+func (c *Client) CancelSubscription(ctx context.Context, subscriptionID, reason, comment string) (*Subscription, error) {
+	cancel := true
+	req := UpdateSubscriptionRequest{CancelAtPeriodEnd: &cancel}
+	if r := strings.TrimSpace(reason); r != "" {
+		req.CustomerCancellationReason = &r
+	}
+	if cm := strings.TrimSpace(comment); cm != "" {
+		req.CustomerCancellationComment = &cm
+	}
+	return c.UpdateSubscription(ctx, subscriptionID, req)
+}
+
+// UncancelSubscription clears cancel_at_period_end on a Polar subscription.
+func (c *Client) UncancelSubscription(ctx context.Context, subscriptionID string) (*Subscription, error) {
+	cancel := false
+	return c.UpdateSubscription(ctx, subscriptionID, UpdateSubscriptionRequest{CancelAtPeriodEnd: &cancel})
+}
+
+// RevokeSubscription immediately revokes a Polar subscription (`DELETE /v1/subscriptions/{id}`).
+func (c *Client) RevokeSubscription(ctx context.Context, subscriptionID string) (*Subscription, error) {
+	trimmed := strings.TrimSpace(subscriptionID)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, "/\\") {
+		return nil, &APIError{Operation: "revoke_subscription", Status: http.StatusUnprocessableEntity, Message: "polar: subscription_id must not be empty"}
+	}
+	var out Subscription
+	if err := c.doJSON(ctx, "revoke_subscription", http.MethodDelete, "/subscriptions/"+url.PathEscape(trimmed), nil, &out, true); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ApplyRetentionDiscount attaches discountID to subscriptionID via PATCH /v1/subscriptions/{id}.
+func (c *Client) ApplyRetentionDiscount(ctx context.Context, subscriptionID, discountID string) (*Subscription, error) {
+	did := strings.TrimSpace(discountID)
+	if did == "" {
+		return nil, &APIError{Operation: "apply_retention_discount", Status: http.StatusUnprocessableEntity, Message: "polar: discount_id must not be empty"}
+	}
+	return c.UpdateSubscription(ctx, subscriptionID, UpdateSubscriptionRequest{DiscountID: &did})
+}
+
+// ExtendBillingPeriodByMonths extends a subscription's current billing period end by
+// freeMonths whole UTC months (clamping month-end days via AddUTCMonths) and PATCHes Polar.
+func (c *Client) ExtendBillingPeriodByMonths(ctx context.Context, subscriptionID string, currentPeriodEnd time.Time, freeMonths int) (*Subscription, time.Time, error) {
+	if currentPeriodEnd.IsZero() {
+		return nil, time.Time{}, &APIError{Operation: "extend_billing_period", Status: http.StatusUnprocessableEntity, Message: "polar: current_period_end is required"}
+	}
+	target := ComputeFreeMonthExtensionEnd(currentPeriodEnd, freeMonths)
+	sub, err := c.UpdateSubscription(ctx, subscriptionID, UpdateSubscriptionRequest{CurrentBillingPeriodEnd: &target})
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return sub, target, nil
+}
+
 // CreateCustomerPortalSession creates a Polar customer portal session for externalCustomerID.
 func (c *Client) CreateCustomerPortalSession(ctx context.Context, externalCustomerID string) (*CustomerPortalSession, error) {
 	trimmed := strings.TrimSpace(externalCustomerID)

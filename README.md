@@ -212,14 +212,17 @@ Built for [Laravel for Go (`go.laravel.com`)](https://go.laravel.com).
 ## Installation
 
 ```bash
-go get github.com/kitze/laravel-go-polar
+go get github.com/kitze/laravel-go-polar@v0.2.0
 ```
 
 ## Key Features
 
-- Complete Polar v1 REST client for checkouts, customer portal sessions, orders, subscriptions, meters, and license keys.
-- Standard Webhooks HMAC-SHA256 signature verification with replay window checks and pluggable deduplication.
-- Callback and typed event hooks (`c.OnWebhook`) for subscription/order lifecycle automation.
+- **Complete Polar v1 REST client**: checkouts, `CreateCustomer` (`POST /v1/customers/`), customer portal sessions, orders, subscriptions (`Get`/`Update`/`Cancel`/`Uncancel`/`Revoke`), meters, and license keys.
+- **Dual-secret Standard Webhooks verification (v0.2.0)**: verifies both `whsec_` base64-decoded keys AND legacy raw UTF-8 secret fallback, plus multi-secret rotation via `VerifyStandardWebhookWithSecrets` / `WebhookSecretSecondary*`, replay tolerance checks, and atomic deduplication.
+- **Full subscription lifecycle & out-of-order safety (v0.2.0)**: parses `subscription.uncanceled` and `subscription.past_due`, with monotonic cursor ranking (`SubscriptionStateRank`, `CompareSubscriptionStateCursors`, `ShouldApplySubscriptionEvent`).
+- **Shared-org unmapped product `202` ignore helper (v0.2.0)**: `NewProductFilter` / `WithProductFilter` / `IgnoreWebhookEvent` acknowledges webhooks for sibling apps in a shared Polar org with HTTP `202 Accepted`.
+- **One-time `order.paid` & checkout metadata helpers (v0.2.0)**: `IsOneTimeOrderPaid`, `IsPolarCheckoutURL`, `ValidateCheckoutSession`, `MetadataString`/`Int`/`Bool`, and consent-gated `SanitizeCheckoutMetadata`.
+- **Retention & 1-click resume helpers (v0.2.0)**: Day-0 trial discount guard (`IsEligibleForRetentionDiscount`, `CanApplyRetentionDiscount`), UTC month-end clamped free-month extensions (`AddUTCMonths`, `ExtendBillingPeriodByMonths`), and domain-separated HMAC-SHA256 1-click resume tokens (`SignResumeToken`, `VerifyResumeToken`, `BuildResumeURL`, `EvaluateResumeStatus`).
 - Supports both Polar production and sandbox environments via environment configuration.
 
 ## Quick Start
