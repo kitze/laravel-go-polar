@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	DefaultAPIVersion              = "2026-10"
 	MinWebhookToleranceSeconds     = 1
 	MaxWebhookToleranceSeconds     = 3600
 	DefaultWebhookToleranceSeconds = 300
@@ -69,6 +70,8 @@ type Config struct {
 	WebhookToleranceSeconds       int
 	WebhookDedupTTLSeconds        int
 	APIBaseURLOverride            string
+	// APIVersion pins the Polar-Version HTTP request header (defaults to DefaultAPIVersion).
+	APIVersion                    string
 	HTTPClient                    *http.Client
 
 	// DisableLegacyRawKeyFallback disables accepting legacy raw UTF-8 whsec_ signatures
@@ -101,6 +104,15 @@ func (c Config) APIBaseURL() (string, error) {
 		return "", err
 	}
 	return env.APIBaseURL(), nil
+}
+
+// ResolvedAPIVersion returns the configured Polar API version header value,
+// defaulting to DefaultAPIVersion ("2026-10") when APIVersion is empty.
+func (c Config) ResolvedAPIVersion() string {
+	if v := strings.TrimSpace(c.APIVersion); v != "" {
+		return v
+	}
+	return DefaultAPIVersion
 }
 
 // AccessToken returns the trimmed access token for the active environment.
@@ -240,6 +252,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		WebhookToleranceSeconds: env.Int("POLAR_WEBHOOK_TOLERANCE_SECONDS", DefaultWebhookToleranceSeconds),
 		WebhookDedupTTLSeconds:  env.Int("POLAR_WEBHOOK_DEDUP_TTL_SECONDS", DefaultWebhookDedupTTLSeconds),
 		APIBaseURLOverride:      env.String("POLAR_API_BASE_URL", ""),
+		APIVersion:              env.String("POLAR_API_VERSION", DefaultAPIVersion),
 	}
 
 	for _, fn := range p.configure {

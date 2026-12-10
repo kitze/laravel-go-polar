@@ -433,6 +433,7 @@ func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody, o
 		return fmt.Errorf("polar: build %s request: %w", op, err)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Polar-Version", c.cfg.ResolvedAPIVersion())
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

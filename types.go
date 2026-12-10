@@ -167,6 +167,7 @@ type Order struct {
 	Status         string          `json:"status"`
 	Paid           bool            `json:"paid"`
 	Amount         int64           `json:"amount"`
+	NetAmount      int64           `json:"net_amount"`
 	TotalAmount    int64           `json:"total_amount"`
 	RefundedAmount int64           `json:"refunded_amount"`
 	Currency       string          `json:"currency"`
@@ -177,6 +178,19 @@ type Order struct {
 	Metadata       map[string]any  `json:"metadata,omitempty"`
 	Customer       *OrderCustomer  `json:"customer,omitempty"`
 	Raw            json.RawMessage `json:"-"`
+}
+
+// EffectiveAmount returns the order's minor-unit amount, preferring NetAmount
+// (canonical from Polar API 2026-10 onward), falling back to legacy Amount,
+// and finally TotalAmount.
+func (o Order) EffectiveAmount() int64 {
+	if o.NetAmount > 0 {
+		return o.NetAmount
+	}
+	if o.Amount > 0 {
+		return o.Amount
+	}
+	return o.TotalAmount
 }
 
 // OrderCustomer is the embedded customer summary on Polar orders/subscriptions.

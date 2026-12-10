@@ -60,6 +60,10 @@ func TestPolarClientEndpoints(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Polar-Version"); got != polar.DefaultAPIVersion {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/checkouts/":
@@ -68,9 +72,10 @@ func TestPolarClientEndpoints(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":     "chk_1",
-				"url":    "https://buy.polar.sh/chk_1",
-				"status": "open",
+				"id":               "chk_1",
+				"url":              "https://buy.polar.sh/chk_1",
+				"status":           "open",
+				"product_price_id": "price_1",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/customer-sessions/":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -90,7 +95,7 @@ func TestPolarClientEndpoints(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/orders/":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items":      []map[string]any{{"id": "ord_9", "paid": true, "total_amount": 4900, "currency": "usd"}},
+				"items":      []map[string]any{{"id": "ord_9", "paid": true, "net_amount": 4000, "total_amount": 4900, "currency": "usd"}},
 				"pagination": map[string]any{"total_count": 1, "max_page": 1},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/customer-portal/license-keys/validate":
@@ -126,7 +131,7 @@ func TestPolarClientEndpoints(t *testing.T) {
 
 	ctx := context.Background()
 	chk, err := client.CreateCheckout(ctx, polar.CreateCheckoutRequest{Products: []string{"prod_1"}})
-	if err != nil || chk.ID != "chk_1" {
+	if err != nil || chk.ID != "chk_1" || chk.ProductPriceID != "price_1" {
 		t.Fatalf("CreateCheckout = (%+v, %v)", chk, err)
 	}
 
@@ -141,7 +146,7 @@ func TestPolarClientEndpoints(t *testing.T) {
 	}
 
 	orders, err := client.ListOrders(ctx, polar.ListOrdersOptions{CustomerID: "cust_42"})
-	if err != nil || len(orders.Items) != 1 || orders.Items[0].ID != "ord_9" {
+	if err != nil || len(orders.Items) != 1 || orders.Items[0].ID != "ord_9" || orders.Items[0].NetAmount != 4000 || orders.Items[0].EffectiveAmount() != 4000 {
 		t.Fatalf("ListOrders = (%+v, %v)", orders, err)
 	}
 
@@ -382,5 +387,131 @@ func TestAPIErrorStatusMappingUnwrapAndProductPathValidation(t *testing.T) {
 		if _, err := client.GetProduct(context.Background(), bad); err == nil {
 			t.Fatalf("GetProduct(%q) unexpectedly succeeded", bad)
 		}
+	}
+}
+
+func TestPolarAPIVersionHeaderOverrideAndOrderNetAmount(t *testing.T) {
+	t.Parallel()
+
+	if polar.DefaultAPIVersion != "2026-10" {
+		t.Fatalf("DefaultAPIVersion = %q, want %q", polar.DefaultAPIVersion, "2026-10")
+	}
+
+	var versions []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		versions = append(versions, r.Header.Get("Polar-Version"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/orders/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"id": "ord_net", "paid": true, "net_amount": 3500, "total_amount": 4200, "currency": "usd"},
+					{"id": "ord_legacy", "paid": true, "amount": 2500, "total_amount": 2900, "currency": "usd"},
+					{"id": "ord_total", "paid": true, "total_amount": 1900, "currency": "usd"},
+				},
+				"pagination": map[string]any{"total_count": 3, "max_page": 1},
+			})
+		case "/customer-portal/license-keys/validate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "lk_1",
+				"organization_id": "org_1",
+				"customer_id":     "cust_1",
+				"benefit_id":      "ben_1",
+				"status":          "granted",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Default APIVersion (and whitespace-only APIVersion) sends "2026-10".
+	defaultClient := polar.NewClient(polar.Config{
+		Enabled:            true,
+		Env:                "sandbox",
+		AccessTokenSandbox: "polar_oat_test",
+		APIBaseURLOverride: srv.URL,
+		APIVersion:         "   ",
+	})
+	orders, err := defaultClient.ListOrders(context.Background(), polar.ListOrdersOptions{})
+	if err != nil {
+		t.Fatalf("ListOrders: %v", err)
+	}
+	if len(orders.Items) != 3 {
+		t.Fatalf("orders len = %d, want 3", len(orders.Items))
+	}
+	if orders.Items[0].NetAmount != 3500 || orders.Items[0].EffectiveAmount() != 3500 {
+		t.Fatalf("ord_net = %+v, EffectiveAmount = %d", orders.Items[0], orders.Items[0].EffectiveAmount())
+	}
+	if orders.Items[1].Amount != 2500 || orders.Items[1].EffectiveAmount() != 2500 {
+		t.Fatalf("ord_legacy = %+v, EffectiveAmount = %d", orders.Items[1], orders.Items[1].EffectiveAmount())
+	}
+	if orders.Items[2].EffectiveAmount() != 1900 {
+		t.Fatalf("ord_total EffectiveAmount = %d, want 1900", orders.Items[2].EffectiveAmount())
+	}
+
+	// 2. Custom APIVersion override sends trimmed version on both authenticated and public endpoints.
+	customClient := polar.NewClient(polar.Config{
+		Enabled:            true,
+		Env:                "sandbox",
+		AccessTokenSandbox: "polar_oat_test",
+		APIBaseURLOverride: srv.URL,
+		APIVersion:         " 2027-01 ",
+	})
+	if _, err := customClient.ListOrders(context.Background(), polar.ListOrdersOptions{}); err != nil {
+		t.Fatalf("custom ListOrders: %v", err)
+	}
+	if _, err := customClient.ValidateLicenseKey(context.Background(), polar.ValidateLicenseKeyRequest{
+		Key:            "KEY-123",
+		OrganizationID: "org_1",
+	}); err != nil {
+		t.Fatalf("custom ValidateLicenseKey: %v", err)
+	}
+
+	wantVersions := []string{"2026-10", "2027-01", "2027-01"}
+	if len(versions) != len(wantVersions) {
+		t.Fatalf("captured Polar-Version headers = %v, want %v", versions, wantVersions)
+	}
+	for i := range wantVersions {
+		if versions[i] != wantVersions[i] {
+			t.Fatalf("request %d Polar-Version = %q, want %q", i, versions[i], wantVersions[i])
+		}
+	}
+
+	// 3. Package.Register reads POLAR_API_VERSION from env and defaults to DefaultAPIVersion.
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{name: "default", val: "", want: "2026-10"},
+		{name: "override", val: "2027-01", want: "2027-01"},
+	} {
+		envMap := map[string]string{
+			"APP_ENV":        "testing",
+			"APP_KEY":        "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			"SESSION_DRIVER": "memory",
+			"CACHE_STORE":    "memory",
+			"POLAR_ENABLED":  "true",
+			"POLAR_ENV":      "sandbox",
+		}
+		if tc.val != "" {
+			envMap["POLAR_API_VERSION"] = tc.val
+		}
+		env := config.NewEnv(envMap)
+		pkg := polar.New()
+		app, err := laravel.New(laravel.Options{
+			Env:      env,
+			Config:   config.FromEnv(env),
+			Packages: []laravel.Package{pkg},
+		})
+		if err != nil {
+			t.Fatalf("%s laravel.New: %v", tc.name, err)
+		}
+		if got := pkg.Config().ResolvedAPIVersion(); got != tc.want {
+			app.Close()
+			t.Fatalf("%s ResolvedAPIVersion() = %q, want %q", tc.name, got, tc.want)
+		}
+		app.Close()
 	}
 }
