@@ -451,3 +451,75 @@ func TestSignedOneClickResumeTokens(t *testing.T) {
 		t.Fatalf("invalid status = %q", got)
 	}
 }
+
+func TestWebhookEmptySignatureHeaderCappedSigPartsAndStrictLegacyFallback(t *testing.T) {
+	t.Parallel()
+
+	whsecSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	now := int64(1765000000)
+	tsStr := strconv.FormatInt(now, 10)
+	body := []byte(`{"type":"order.paid","data":{"id":"ord_1","total_amount":1000,"currency":"usd"}}`)
+
+	// 1. Empty or whitespace signature header returns 400 ErrWebhookMissingHeaders.
+	for _, emptySig := range []string{"", "   \t  "} {
+		_, err := polar.VerifyStandardWebhook(whsecSecret, "msg_1", tsStr, emptySig, body, now, 300)
+		if !errors.Is(err, polar.ErrWebhookMissingHeaders) {
+			t.Fatalf("VerifyStandardWebhook empty sig %q = %v, want ErrWebhookMissingHeaders (400)", emptySig, err)
+		}
+	}
+	if _, err := polar.VerifyStandardWebhook(whsecSecret, "msg_1", "  ", "v1,abc", body, now, 300); !errors.Is(err, polar.ErrWebhookMissingHeaders) {
+		t.Fatalf("VerifyStandardWebhook empty timestamp = %v, want ErrWebhookMissingHeaders (400)", err)
+	}
+
+	// 2. Signature header with > MaxWebhookSignatureParts (8) entries is rejected (prevents CPU DoS),
+	//    even if a valid signature is appended at the end.
+	validSig, err := polar.SignStandardWebhook(whsecSecret, "msg_cap", now, body)
+	if err != nil {
+		t.Fatalf("SignStandardWebhook: %v", err)
+	}
+	tooMany := strings.Repeat("v1,AAAA ", polar.MaxWebhookSignatureParts) + validSig
+	if _, err := polar.VerifyStandardWebhook(whsecSecret, "msg_cap", tsStr, tooMany, body, now, 300); !errors.Is(err, polar.ErrWebhookInvalidSignature) {
+		t.Fatalf("expected ErrWebhookInvalidSignature for >%d sigParts, got %v", polar.MaxWebhookSignatureParts, err)
+	}
+	// Exactly MaxWebhookSignatureParts with valid sig at end succeeds.
+	atLimit := strings.Repeat("v1,AAAA ", polar.MaxWebhookSignatureParts-1) + validSig
+	if _, err := polar.VerifyStandardWebhook(whsecSecret, "msg_cap", tsStr, atLimit, body, now, 300); err != nil {
+		t.Fatalf("expected valid sig at limit (%d parts) to pass, got %v", polar.MaxWebhookSignatureParts, err)
+	}
+
+	// 3. Malformed whsec_ secret fails closed in CandidateWebhookKeys instead of falling back to raw bytes.
+	if _, err := polar.CandidateWebhookKeys("whsec_not*valid*base64!"); !errors.Is(err, polar.ErrWebhookUnconfigured) {
+		t.Fatalf("malformed whsec_ should fail closed, got %v", err)
+	}
+	if _, err := polar.CandidateWebhookKeys("whsec_"); !errors.Is(err, polar.ErrWebhookUnconfigured) {
+		t.Fatalf("empty whsec_ should fail closed, got %v", err)
+	}
+
+	// 4. DisableLegacyRawKeyFallback rejects legacy raw UTF-8 signatures while accepting standard base64 signatures.
+	rawSig, err := polar.SignStandardWebhookRaw(whsecSecret, "msg_legacy", now, body)
+	if err != nil {
+		t.Fatalf("SignStandardWebhookRaw: %v", err)
+	}
+	strictCfg := polar.Config{
+		Enabled:                     true,
+		Env:                         "sandbox",
+		WebhookSecretSandbox:        whsecSecret,
+		DisableLegacyRawKeyFallback: true,
+	}
+	reqRaw := httptest.NewRequest(http.MethodPost, "/webhooks/polar", bytes.NewReader(body))
+	reqRaw.Header.Set("webhook-id", "msg_legacy")
+	reqRaw.Header.Set("webhook-timestamp", tsStr)
+	reqRaw.Header.Set("webhook-signature", rawSig)
+	if _, _, err := polar.ProcessWebhookRequest(context.Background(), strictCfg, nil, reqRaw, time.Unix(now, 0).UTC(), nil); !errors.Is(err, polar.ErrWebhookInvalidSignature) {
+		t.Fatalf("DisableLegacyRawKeyFallback should reject raw sig, got %v", err)
+	}
+
+	stdSig, _ := polar.SignStandardWebhook(whsecSecret, "msg_std", now, body)
+	reqStd := httptest.NewRequest(http.MethodPost, "/webhooks/polar", bytes.NewReader(body))
+	reqStd.Header.Set("webhook-id", "msg_std")
+	reqStd.Header.Set("webhook-timestamp", tsStr)
+	reqStd.Header.Set("webhook-signature", stdSig)
+	if status, _, err := polar.ProcessWebhookRequest(context.Background(), strictCfg, nil, reqStd, time.Unix(now, 0).UTC(), nil); err != nil || status != http.StatusOK {
+		t.Fatalf("DisableLegacyRawKeyFallback should accept standard sig, got (%d, %v)", status, err)
+	}
+}

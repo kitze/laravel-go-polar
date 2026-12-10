@@ -71,6 +71,10 @@ type Config struct {
 	APIBaseURLOverride            string
 	HTTPClient                    *http.Client
 
+	// DisableLegacyRawKeyFallback disables accepting legacy raw UTF-8 whsec_ signatures
+	// and enforces strict Standard Webhooks base64 key decoding only.
+	DisableLegacyRawKeyFallback bool
+
 	// OnWebhook is an optional callback invoked by the auto-mounted webhook route
 	// when Enabled is true and OnWebhook is non-nil.
 	OnWebhook WebhookCallback

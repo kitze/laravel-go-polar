@@ -245,28 +245,49 @@ func DecodeWebhookSecret(secret string) ([]byte, error) {
 	return key, nil
 }
 
-// CandidateWebhookKeys returns all valid HMAC key derivations for a single secret,
-// supporting both Standard Webhooks (`whsec_` base64-decoded) AND legacy Polar SDK
-// raw UTF-8 secret bytes so deliveries verify seamlessly across SDK versions.
+const (
+	// MaxWebhookSignatureParts caps the number of space-separated signature entries
+	// parsed from a single webhook-signature header to prevent CPU DoS.
+	MaxWebhookSignatureParts = 8
+	maxWebhookSignatureBytes = 4096
+)
+
+// CandidateWebhookKeys returns all valid HMAC key derivations for a single secret.
+//
+// For Standard Webhooks `whsec_<base64>` secrets, the base64 suffix MUST be valid
+// and non-empty (malformed `whsec_` secrets fail closed instead of falling back to
+// raw bytes). For valid `whsec_` secrets, both the base64-decoded bytes and the
+// legacy Polar SDK raw UTF-8 secret bytes are returned for backwards compatibility
+// across Polar SDK versions. When strict Standard Webhooks verification without
+// legacy raw-key fallback is desired, use DecodeWebhookSecret or set
+// Config.DisableLegacyRawKeyFallback.
 func CandidateWebhookKeys(secret string) ([][]byte, error) {
 	trimmed := strings.TrimSpace(secret)
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
 		return nil, ErrWebhookUnconfigured
 	}
 	keys := make([][]byte, 0, 2)
 	if strings.HasPrefix(trimmed, "whsec_") {
-		encoded := strings.TrimSpace(strings.TrimPrefix(trimmed, "whsec_"))
-		if decoded, err := decodeBase64Flexible(encoded); err == nil && len(decoded) > 0 {
-			keys = append(keys, decoded)
+		encoded := strings.TrimPrefix(trimmed, "whsec_")
+		if encoded == "" {
+			return nil, ErrWebhookUnconfigured
 		}
-		// Legacy Polar SDK fallback: raw UTF-8 bytes of the full whsec_... string.
+		decoded, err := decodeBase64Flexible(encoded)
+		if err != nil || len(decoded) == 0 {
+			return nil, ErrWebhookUnconfigured
+		}
+		keys = append(keys, decoded)
+		// Legacy Polar SDK compatibility fallback: raw UTF-8 bytes of the valid whsec_... string.
 		keys = append(keys, []byte(trimmed))
 		return keys, nil
 	}
-	// Raw UTF-8 secret (e.g. polar_whs_...) first, plus optional base64 decode fallback.
+	// Raw UTF-8 secret (e.g. polar_whs_...). Only append base64 decode fallback when
+	// the secret is strictly canonical base64 and differs from raw bytes.
 	keys = append(keys, []byte(trimmed))
-	if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) > 0 {
-		keys = append(keys, decoded)
+	if !strings.HasPrefix(trimmed, "polar_whs_") {
+		if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+			keys = append(keys, decoded)
+		}
 	}
 	return keys, nil
 }
@@ -322,8 +343,21 @@ func VerifyStandardWebhookWithSecrets(
 	body []byte,
 	nowUnix, toleranceSecs int64,
 ) (int64, error) {
-	if strings.TrimSpace(webhookID) == "" {
+	return verifyStandardWebhookWithSecrets(secrets, webhookID, timestampHeader, signatureHeader, body, nowUnix, toleranceSecs, false)
+}
+
+func verifyStandardWebhookWithSecrets(
+	secrets []string,
+	webhookID, timestampHeader, signatureHeader string,
+	body []byte,
+	nowUnix, toleranceSecs int64,
+	disableLegacyRawFallback bool,
+) (int64, error) {
+	if strings.TrimSpace(webhookID) == "" || strings.TrimSpace(timestampHeader) == "" || strings.TrimSpace(signatureHeader) == "" {
 		return 0, ErrWebhookMissingHeaders
+	}
+	if len(signatureHeader) > maxWebhookSignatureBytes {
+		return 0, ErrWebhookInvalidSignature
 	}
 	if toleranceSecs < MinWebhookToleranceSeconds || toleranceSecs > MaxWebhookToleranceSeconds {
 		return 0, ErrWebhookUnconfigured
@@ -340,9 +374,23 @@ func VerifyStandardWebhookWithSecrets(
 		return 0, ErrWebhookInvalidTimestamp
 	}
 
+	sigParts := strings.Fields(signatureHeader)
+	if len(sigParts) == 0 {
+		return 0, ErrWebhookMissingHeaders
+	}
+	if len(sigParts) > MaxWebhookSignatureParts {
+		return 0, ErrWebhookInvalidSignature
+	}
+
 	var allKeys [][]byte
 	for _, s := range secrets {
 		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		if disableLegacyRawFallback {
+			if key, err := DecodeWebhookSecret(s); err == nil {
+				allKeys = append(allKeys, key)
+			}
 			continue
 		}
 		if cand, err := CandidateWebhookKeys(s); err == nil {
@@ -353,7 +401,6 @@ func VerifyStandardWebhookWithSecrets(
 		return 0, ErrWebhookUnconfigured
 	}
 
-	sigParts := strings.Fields(signatureHeader)
 	for _, key := range allKeys {
 		expected := signRawTimestamp(key, webhookID, tsRaw, body)
 		expectedSig := []byte(strings.TrimPrefix(expected, "v1,"))
@@ -563,7 +610,7 @@ func ProcessWebhookRequest(
 		return 0, nil, ErrWebhookInvalidPayload
 	}
 
-	verifiedTS, err := VerifyStandardWebhookWithSecrets(secrets, webhookID, tsHeader, sigHeader, body, now.Unix(), tolerance)
+	verifiedTS, err := verifyStandardWebhookWithSecrets(secrets, webhookID, tsHeader, sigHeader, body, now.Unix(), tolerance, cfg.DisableLegacyRawKeyFallback)
 	if err != nil {
 		return 0, nil, err
 	}
