@@ -1,6 +1,7 @@
 package polar
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -178,19 +179,73 @@ type Order struct {
 	Metadata       map[string]any  `json:"metadata,omitempty"`
 	Customer       *OrderCustomer  `json:"customer,omitempty"`
 	Raw            json.RawMessage `json:"-"`
+
+	hasAmount      bool
+	hasNetAmount   bool
+	hasTotalAmount bool
+}
+
+// UnmarshalJSON decodes a Polar order while preserving the raw JSON payload and
+// tracking explicit field presence for effective amount calculation.
+func (o *Order) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	type orderAlias Order
+	var decoded struct {
+		orderAlias
+		AmountPtr      *int64 `json:"amount"`
+		NetAmountPtr   *int64 `json:"net_amount"`
+		TotalAmountPtr *int64 `json:"total_amount"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*o = Order(decoded.orderAlias)
+	if decoded.AmountPtr != nil {
+		o.Amount = *decoded.AmountPtr
+		o.hasAmount = true
+	}
+	if decoded.NetAmountPtr != nil {
+		o.NetAmount = *decoded.NetAmountPtr
+		o.hasNetAmount = true
+	}
+	if decoded.TotalAmountPtr != nil {
+		o.TotalAmount = *decoded.TotalAmountPtr
+		o.hasTotalAmount = true
+	}
+	o.Raw = append(json.RawMessage(nil), data...)
+	return nil
+}
+
+// selectEffectiveOrderAmount chooses the canonical minor-unit amount across REST
+// Order objects and order.paid webhooks: net_amount > amount > total_amount.
+// When explicit JSON field presence is recorded, an explicit zero (e.g. a 100%
+// discounted order) takes precedence over lower-priority fallback fields.
+func selectEffectiveOrderAmount(netAmount, amount, totalAmount int64, hasNet, hasAmount, hasTotal bool) int64 {
+	if hasNet || hasAmount || hasTotal {
+		if hasNet {
+			return netAmount
+		}
+		if hasAmount {
+			return amount
+		}
+		return totalAmount
+	}
+	if netAmount > 0 {
+		return netAmount
+	}
+	if amount > 0 {
+		return amount
+	}
+	return totalAmount
 }
 
 // EffectiveAmount returns the order's minor-unit amount, preferring NetAmount
 // (canonical from Polar API 2026-10 onward), falling back to legacy Amount,
 // and finally TotalAmount.
 func (o Order) EffectiveAmount() int64 {
-	if o.NetAmount > 0 {
-		return o.NetAmount
-	}
-	if o.Amount > 0 {
-		return o.Amount
-	}
-	return o.TotalAmount
+	return selectEffectiveOrderAmount(o.NetAmount, o.Amount, o.TotalAmount, o.hasNetAmount, o.hasAmount, o.hasTotalAmount)
 }
 
 // OrderCustomer is the embedded customer summary on Polar orders/subscriptions.

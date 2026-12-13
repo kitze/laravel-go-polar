@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const maxAPIResponseBytes = 4 << 20
 
 // APIError represents an error returned by the Polar API or local validation.
 type APIError struct {
@@ -120,11 +123,17 @@ func (c *Client) CreateCheckout(ctx context.Context, req CreateCheckoutRequest) 
 	if len(req.Products) == 0 {
 		return nil, &APIError{Operation: "create_checkout", Status: http.StatusUnprocessableEntity, Message: "polar: products must contain at least one product ID"}
 	}
-	for _, p := range req.Products {
-		if strings.TrimSpace(p) == "" {
+	products := make([]string, len(req.Products))
+	for i, p := range req.Products {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
 			return nil, &APIError{Operation: "create_checkout", Status: http.StatusUnprocessableEntity, Message: "polar: product ID must not be empty"}
 		}
+		products[i] = trimmed
 	}
+	req.Products = products
+	req.ExternalCustomerID = strings.TrimSpace(req.ExternalCustomerID)
+	req.DiscountID = strings.TrimSpace(req.DiscountID)
 	var out CheckoutSession
 	if err := c.doJSON(ctx, "create_checkout", http.MethodPost, "/checkouts/", req, &out, true); err != nil {
 		return nil, err
@@ -447,7 +456,7 @@ func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody, o
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
 		return &APIError{Operation: op, Status: http.StatusBadGateway, Message: fmt.Sprintf("polar: %s read body error", op), Err: err}
 	}
@@ -458,20 +467,65 @@ func (c *Client) doJSON(ctx context.Context, op, method, path string, reqBody, o
 			Status:    resp.StatusCode,
 			Message:   fmt.Sprintf("polar: %s failed with HTTP %d", op, resp.StatusCode),
 		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-				if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
-					apiErr.RetryAfter = time.Duration(secs) * time.Second
-				}
-			}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			apiErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now().UTC())
 		}
 		return apiErr
 	}
 
-	if out != nil && len(respBytes) > 0 {
-		if err := json.Unmarshal(respBytes, out); err != nil {
-			return fmt.Errorf("polar: decode %s response: %w", op, err)
+	if len(respBytes) > maxAPIResponseBytes {
+		return &APIError{
+			Operation: op,
+			Status:    http.StatusBadGateway,
+			Message:   fmt.Sprintf("polar: %s response exceeds size limit", op),
+		}
+	}
+
+	if out != nil {
+		data := bytes.TrimSpace(respBytes)
+		if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+			return &APIError{
+				Operation: op,
+				Status:    http.StatusBadGateway,
+				Message:   fmt.Sprintf("polar: %s missing response object", op),
+			}
+		}
+		if err := json.Unmarshal(data, out); err != nil {
+			return &APIError{
+				Operation: op,
+				Status:    http.StatusBadGateway,
+				Message:   fmt.Sprintf("polar: decode %s response", op),
+				Err:       err,
+			}
 		}
 	}
 	return nil
+}
+
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	ra := strings.TrimSpace(value)
+	if ra == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(ra, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		const maxSecs = int64(math.MaxInt64 / time.Second)
+		if secs > maxSecs {
+			return time.Duration(maxSecs) * time.Second
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		d := t.UTC().Sub(now.UTC())
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	return 0
 }

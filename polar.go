@@ -71,8 +71,8 @@ type Config struct {
 	WebhookDedupTTLSeconds        int
 	APIBaseURLOverride            string
 	// APIVersion pins the Polar-Version HTTP request header (defaults to DefaultAPIVersion).
-	APIVersion                    string
-	HTTPClient                    *http.Client
+	APIVersion string
+	HTTPClient *http.Client
 
 	// DisableLegacyRawKeyFallback disables accepting legacy raw UTF-8 whsec_ signatures
 	// and enforces strict Standard Webhooks base64 key decoding only.

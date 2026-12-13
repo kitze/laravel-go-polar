@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -286,6 +287,9 @@ func TestWebhookInFlightPanicDedupTTLAndRefundedParsing(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlockA := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unlockA)
 	errA := make(chan error, 1)
 	go func() {
 		_, _, err := polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makeReq(), now, func(context.Context, *polar.WebhookEvent) error {
@@ -295,7 +299,13 @@ func TestWebhookInFlightPanicDedupTTLAndRefundedParsing(t *testing.T) {
 		})
 		errA <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-errA:
+		t.Fatalf("worker A exited before callback: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker A callback")
+	}
 
 	// Concurrent delivery B while A is in-flight must get ErrWebhookInProgress (503).
 	_, _, errB := polar.ProcessWebhookRequest(context.Background(), cfg, dedup, makeReq(), now, func(context.Context, *polar.WebhookEvent) error {
@@ -306,7 +316,7 @@ func TestWebhookInFlightPanicDedupTTLAndRefundedParsing(t *testing.T) {
 		t.Fatalf("in-flight duplicate err = %v, want ErrWebhookInProgress", errB)
 	}
 
-	close(release)
+	unlockA()
 	if err := <-errA; err == nil {
 		t.Fatal("expected A to fail")
 	}

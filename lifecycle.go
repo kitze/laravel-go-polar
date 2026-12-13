@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -83,6 +84,7 @@ type SubscriptionStateCursor struct {
 }
 
 // NewSubscriptionStateCursor builds a SubscriptionStateCursor from a parsed WebhookEvent.
+// Ordering priority: subscription ModifiedAt > provider envelope Timestamp > webhook delivery timestamp.
 func NewSubscriptionStateCursor(ev *WebhookEvent) SubscriptionStateCursor {
 	if ev == nil {
 		return SubscriptionStateCursor{}
@@ -91,10 +93,19 @@ func NewSubscriptionStateCursor(ev *WebhookEvent) SubscriptionStateCursor {
 	var modifiedAt *time.Time
 	if ev.Subscription != nil {
 		status = ev.Subscription.Status
-		modifiedAt = ev.Subscription.ModifiedAt
+		if ev.Subscription.ModifiedAt != nil && !ev.Subscription.ModifiedAt.IsZero() {
+			t := ev.Subscription.ModifiedAt.UTC()
+			modifiedAt = &t
+		}
+	}
+	var eventAt time.Time
+	if ev.Timestamp != nil && !ev.Timestamp.IsZero() {
+		eventAt = ev.Timestamp.UTC()
+	} else if ev.WebhookTimestamp != 0 {
+		eventAt = time.Unix(ev.WebhookTimestamp, 0).UTC()
 	}
 	return SubscriptionStateCursor{
-		EventAt:     time.Unix(ev.WebhookTimestamp, 0).UTC(),
+		EventAt:     eventAt,
 		EventID:     ev.WebhookID,
 		EventType:   ev.Type,
 		Status:      status,
@@ -105,7 +116,7 @@ func NewSubscriptionStateCursor(ev *WebhookEvent) SubscriptionStateCursor {
 }
 
 // CompareSubscriptionStateCursors returns >0 when left is newer than right,
-// <0 when left is older than right, and 0 when both cursors are identical.
+// <0 when left is older than right, and 0 when both cursors are equivalent.
 func CompareSubscriptionStateCursors(left, right SubscriptionStateCursor) int {
 	leftAt := left.EventAt
 	if left.ModifiedAt != nil && !left.ModifiedAt.IsZero() {
@@ -114,12 +125,6 @@ func CompareSubscriptionStateCursors(left, right SubscriptionStateCursor) int {
 	rightAt := right.EventAt
 	if right.ModifiedAt != nil && !right.ModifiedAt.IsZero() {
 		rightAt = right.ModifiedAt.UTC()
-	}
-
-	// Legacy/migrated baselines use local timestamps rather than Polar's provider clock:
-	// a more restrictive provider state (e.g. revoked/unpaid) always overrides it.
-	if right.LegacyBaseline && left.Restriction > right.Restriction {
-		return 1
 	}
 
 	if !leftAt.Equal(rightAt) {
@@ -144,7 +149,12 @@ func CompareSubscriptionStateCursors(left, right SubscriptionStateCursor) int {
 }
 
 // ShouldApplySubscriptionEvent reports whether incoming strictly supersedes current.
+// Legacy/migrated baselines use local timestamps rather than Polar's provider clock,
+// so a more restrictive non-legacy provider state (e.g. revoked/unpaid) always overrides them.
 func ShouldApplySubscriptionEvent(incoming, current SubscriptionStateCursor) bool {
+	if current.LegacyBaseline && !incoming.LegacyBaseline && incoming.Restriction > current.Restriction {
+		return true
+	}
 	return CompareSubscriptionStateCursors(incoming, current) > 0
 }
 
@@ -283,15 +293,12 @@ func IsOneTimeOrderPaid(ev *WebhookEvent) bool {
 }
 
 // OrderPaidEffectiveAmount returns the minor-unit amount for an order.paid event,
-// preferring NetAmount when positive and falling back to Amount.
+// using the same priority as Order.EffectiveAmount(): NetAmount > Amount > TotalAmount.
 func OrderPaidEffectiveAmount(ev *OrderPaidEvent) int64 {
 	if ev == nil {
 		return 0
 	}
-	if ev.NetAmount > 0 {
-		return ev.NetAmount
-	}
-	return ev.Amount
+	return selectEffectiveOrderAmount(ev.NetAmount, ev.Amount, ev.TotalAmount, ev.hasNetAmount, ev.hasAmount, ev.hasTotalAmount)
 }
 
 // MetadataString returns the first non-empty trimmed string found across keys in meta.
@@ -312,10 +319,13 @@ func MetadataString(meta map[string]any, keys ...string) string {
 }
 
 // MetadataInt returns the first valid integer found across keys in meta.
+// Fractional floats, non-finite floats, and values overflowing platform int are rejected.
 func MetadataInt(meta map[string]any, keys ...string) (int, bool) {
 	if meta == nil {
 		return 0, false
 	}
+	minFloat := float64(math.MinInt)
+	maxFloatExcl := -minFloat // exact power of 2 (2^63 on 64-bit, 2^31 on 32-bit)
 	for _, k := range keys {
 		raw, ok := meta[k]
 		if !ok || raw == nil {
@@ -325,16 +335,20 @@ func MetadataInt(meta map[string]any, keys ...string) (int, bool) {
 		case int:
 			return v, true
 		case int64:
-			return int(v), true
+			if v >= int64(math.MinInt) && v <= int64(math.MaxInt) {
+				return int(v), true
+			}
 		case float64:
-			return int(v), true
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v && v >= minFloat && v < maxFloatExcl {
+				return int(v), true
+			}
 		case json.Number:
-			if n, err := v.Int64(); err == nil {
+			if n, err := strconv.ParseInt(strings.TrimSpace(v.String()), 10, strconv.IntSize); err == nil {
 				return int(n), true
 			}
 		case string:
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-				return n, true
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, strconv.IntSize); err == nil {
+				return int(n), true
 			}
 		}
 	}

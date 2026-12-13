@@ -102,16 +102,22 @@ func BuildResumeURL(baseURL, token string) string {
 }
 
 // EvaluateResumeStatus inspects a Polar subscription to determine whether a
-// 1-click resume flow should show ended, already_active, or resumable.
+// 1-click resume flow should show ended, already_active, resumable, or invalid.
 func EvaluateResumeStatus(sub *Subscription) ResumeTokenStatus {
 	if sub == nil || strings.TrimSpace(sub.ID) == "" {
 		return ResumeStatusInvalid
 	}
-	if IsTerminalSubscriptionStatus(sub.Status) {
+	status := strings.ToLower(strings.TrimSpace(sub.Status))
+	if IsTerminalSubscriptionStatus(status) {
 		return ResumeStatusEnded
 	}
-	if !sub.CancelAtPeriodEnd {
+	switch status {
+	case "active", "trialing":
+		if sub.CancelAtPeriodEnd {
+			return ResumeStatusResumable
+		}
 		return ResumeStatusAlreadyActive
+	default:
+		return ResumeStatusInvalid
 	}
-	return ResumeStatusResumable
 }
